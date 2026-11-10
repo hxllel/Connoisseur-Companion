@@ -26,8 +26,6 @@ import warnings
 warnings.warn = warn
 warnings.filterwarnings('ignore')
 
-
-### Your Code Here:
 ### 1.1: Define the file_path to the text file
 file_path = "./California-Culinary-Map.txt"
 
