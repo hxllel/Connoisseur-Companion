@@ -6,6 +6,7 @@
 import glob
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -26,16 +27,27 @@ print("✅ Environment ready")
 # Load structured data from Module 1
 # ================================
 
-# NOTE: Ensure the JSON files are in your current working directory.
+# Rutas relativas al archivo para que el script funcione desde cualquier carpeta.
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = SCRIPT_DIR.parent
+DATA_DIR = PROJECT_DIR / "data"
 
-with open("../data/structured_restaurant_data.json", "r") as f:
+with open(DATA_DIR / "structured_restaurant_data.json", "r", encoding="utf-8") as f:
     restaurants = json.load(f)
 
-with open("augmented_food_recipe.json", "r") as f:
+with open(DATA_DIR / "augmented_food_recipe.json", "r", encoding="utf-8") as f:
     recipes = json.load(f)
+
+# Ordenar las imágenes por número de receta, no por orden alfabético.
+IMAGE_DIR = DATA_DIR / "synthetic-recipe-images" / "synthetic_recipe_images"
+image_paths = sorted(
+    glob.glob(str(IMAGE_DIR / "*.png")),
+    key=lambda path: int(re.search(r"(\d+)", Path(path).stem).group(1)),
+)
 
 print(f"✅ Loaded restaurants: {len(restaurants)}")
 print(f"✅ Loaded recipes:     {len(recipes)}")
+print(f"✅ Found recipe images: {len(image_paths)}")
 
 
 # ================================
@@ -44,6 +56,7 @@ print(f"✅ Loaded recipes:     {len(recipes)}")
 
 # ---- Text embedding model (384-d) ----
 text_model = SentenceTransformer("all-MiniLM-L6-v2")
+
 
 def embed_texts(texts, batch_size=64):
     return text_model.encode(
@@ -70,8 +83,17 @@ def embed_images(paths, batch_size=16):
         batch = paths[i:i+batch_size]
         imgs = [Image.open(p).convert("RGB") for p in batch]
         inputs = clip_processor(images=imgs, return_tensors="pt").to(device)
-        feats = clip_model.get_image_features(**inputs)          # (B,512)
-        feats = feats / feats.norm(dim=-1, keepdim=True)         # cosine-ready
+
+        image_outputs = clip_model.vision_model(
+            pixel_values=inputs["pixel_values"]
+        )
+
+        pooled = getattr(image_outputs, "pooler_output", None)
+        if pooled is None:
+            pooled = image_outputs[1]
+
+        feats = clip_model.visual_projection(pooled)
+        feats = feats / feats.norm(dim=-1, keepdim=True)
         vecs.append(feats.cpu().numpy().astype(np.float32))
     return np.vstack(vecs)
 
@@ -140,6 +162,7 @@ print("✅ image docs:", len(image_docs))
 # Construct and Persist Multimodal Vector Indexes
 # ================================
 
+# Guardar la base vectorial en la ubicación que utilizan los scripts de recuperación.
 DB_DIR = str((Path.home() / "chroma_multimodal").resolve())
 
 if os.path.isdir(DB_DIR):
@@ -179,5 +202,23 @@ image_db._collection.upsert(
 )
 
 print("✅ Image DB ready")
+
+# ----- portable vector database file -----
+# Además de Chroma, guarda ambas colecciones en un único archivo comprimido.
+OUTPUT_FILE = SCRIPT_DIR / "multimodal_vector_db.npz"
+
+np.savez_compressed(
+    OUTPUT_FILE,
+    article_ids=np.array([d.metadata["doc_id"] for d in article_docs]),
+    article_embeddings=A,
+    article_documents=np.array([d.page_content for d in article_docs]),
+    article_metadatas=np.array(json.dumps([d.metadata for d in article_docs], ensure_ascii=False)),
+    image_ids=np.array([d.metadata["doc_id"] for d in image_docs]),
+    image_embeddings=V,
+    image_documents=np.array([d.page_content for d in image_docs]),
+    image_metadatas=np.array(json.dumps([d.metadata for d in image_docs], ensure_ascii=False)),
+)
+
+print(f"✅ Vector database saved to file: {OUTPUT_FILE}")
 print("🎉 Multimodal Vector Index Construction COMPLETE")
 

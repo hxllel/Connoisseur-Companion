@@ -1,460 +1,192 @@
-import os
 import json
-from typing import TypedDict, List, Dict, Any
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
 from openai import OpenAI
 
 
+MAIN_DIR = Path(__file__).resolve().parent.parent
+RETRIEVAL_DIR = MAIN_DIR / "retrieve_information"
+if str(RETRIEVAL_DIR) not in sys.path:
+    sys.path.insert(0, str(RETRIEVAL_DIR))
 
-# Configure OpenAI API
-# os.environ["OPENAI_API_KEY"] = "your-api-key-here"
 
 client = OpenAI()
-MODEL = "gpt-6.1-sol"
+MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 
-# Agent configurations from Lesson 1
-agent_configs = {
-    "user_profile_generator": {
-        "role": "User Profile Generator",
-        "goal": "Analyze user restaurant visit history and social media posts to create a comprehensive profile.",
-        "backstory": """You are an expert user behavior analyst with 10 years of experience in the food industry. 
-        You excel at identifying patterns in dining behavior and building rich user profiles."""
-    },
+AGENT_CONFIGS = {
     "rag_retriever": {
         "role": "RAG Retriever",
-        "goal": "Query multimodal vector databases to retrieve relevant restaurants and recipes.",
-        "backstory": """You are a data retrieval specialist with expertise in vector databases and semantic search."""
+        "goal": "Recover the most relevant restaurants and recipes from the multimodal vector database.",
     },
-    "food_trend_analyst": {
+    "trend_analyst": {
         "role": "Food Trend Analyst",
-        "goal": "Identify current food trends and emerging dining concepts.",
-        "backstory": """You are a culinary journalist who has spent 15 years covering food culture across global markets."""
+        "goal": "Identify culinary trends represented by the retrieved options.",
     },
-    "food_style_expert": {
+    "style_expert": {
         "role": "Food Style Expert",
-        "goal": "Analyze cuisine types and flavor profiles to match user preferences.",
-        "backstory": """You are a trained chef and culinary anthropologist with expertise in global cuisines."""
+        "goal": "Analyze cuisine, flavor, ambiance, and style fit.",
     },
     "nutrition_expert": {
         "role": "Nutrition Expert",
-        "goal": "Evaluate nutritional content and ensure dietary compliance.",
-        "backstory": """You are a registered dietitian with 8 years of clinical experience."""
+        "goal": "Summarize dietary and nutritional considerations without assuming a user profile.",
     },
     "recommendation_expert": {
         "role": "Recommendation Expert",
-        "goal": "Synthesize insights from all agents into final recommendations.",
-        "backstory": """You are a recommendation systems architect with experience in personalization engines."""
-    }
+        "goal": "Produce a concise, evidence-based final restaurant recommendation.",
+    },
 }
 
-print("Agent configurations loaded successfully!")
 
-
-# Define the shared state structure as a dictionary.
-# Every node reads from and writes to this state.
-INITIAL_STATE = {
-    # Input
-    "user_input": "",
-    
-    # Phase 1: User Analysis
-    "user_profile": {},
-    
-    # Phase 2: Data Retrieval
-    "retrieved_restaurants": [],
-    "retrieved_recipes": [],
-    
-    # Phase 3: Analysis (Parallel)
-    "trend_analysis": {},
-    "style_analysis": {},
-    "nutrition_analysis": {},
-    
-    # Phase 4: Synthesis
-    "final_recommendations": {},
-    
-    # Metadata
-    "workflow_step": "start"
-}
-
-print(f"State structure defined with {len(INITIAL_STATE)} fields:")
-for key in INITIAL_STATE:
-    print(f"  - {key}")
-
-
-def call_agent(agent_key: str, user_message: str) -> str:
-    """Call an agent with a specific message and return its response."""
-    config = agent_configs[agent_key]
-    
-    system_prompt = f"""You are a {config['role']}.
-    
-Your goal: {config['goal']}
-
-Your background: {config['backstory']}
-
-Respond with structured, actionable output."""
-    
+def call_agent(agent_key: str, user_message: str, temperature: float = 0.3) -> str:
+    """Call an OpenAI model for one role in the recommendation workflow."""
+    config = AGENT_CONFIGS[agent_key]
     response = client.chat.completions.create(
         model=MODEL,
-        temperature=0.7,
+        temperature=temperature,
         messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_message}
-        ]
+            {
+                "role": "system",
+                "content": (
+                    f"You are a {config['role']}. {config['goal']} "
+                    "Return valid JSON unless the final synthesis explicitly requests prose."
+                ),
+            },
+            {"role": "user", "content": user_message},
+        ],
     )
     return response.choices[0].message.content
 
 
-def node_generate_profile(state: dict) -> dict:
-    """Generate user profile from input data."""
-    print("\n[Phase 1] Generating user profile...")
-    
-    user_message = f"""Analyze this user data and create a comprehensive profile:
+def parse_json(response: str) -> dict[str, Any]:
+    """Parse a model JSON response, tolerating Markdown code fences."""
+    text = response.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return json.loads(text)
 
-{state['user_input']}
 
-Provide output in JSON format with these keys:
-- favorite_cuisines (list)
-- dietary_restrictions (list)
-- dining_occasions (list)
-- price_range (string)
-- adventurousness_score (1-10)
-- flavor_preferences (list)
-- summary (string)
-"""
-    
+def node_retrieve_candidates(user_query: str) -> list[dict[str, Any]]:
+    """Retrieve candidates using the existing multimodal fusion methods and ChromaDB."""
+    import multimodal_similarity_fusion as fusion
+
+    rows = fusion.fuse_rank(
+        user_query,
+        k_text=8,
+        k_img=8,
+        w_text=0.6,
+        w_img=0.4,
+        top_n=10,
+    )
+    return rows
+
+
+def node_analyze_trends(user_query: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    prompt = f"""User request:
+{user_query}
+
+Retrieved candidates:
+{json.dumps(candidates, ensure_ascii=False, indent=2)}
+
+Identify 3-5 relevant food and dining trends supported by these candidates.
+Return JSON: {{"trends": [{{"name": str, "description": str, "relevance": str}}]}}"""
     try:
-        response = call_agent("user_profile_generator", user_message)
-        user_profile = json.loads(response)
-        print(f"✓ User profile generated: {user_profile.get('summary', 'No summary')}")
-    except Exception as e:
-        print(f"⚠ Error generating profile: {e}")
-        user_profile = {"error": str(e)}
-    
-    state["user_profile"] = user_profile
-    state["workflow_step"] = "profile_generated"
-    return state
+        return parse_json(call_agent("trend_analyst", prompt))
+    except (json.JSONDecodeError, Exception) as error:
+        return {"error": str(error), "trends": []}
 
 
-def node_retrieve_candidates(state: dict) -> dict:
-    """Retrieve restaurant and recipe candidates from vector database."""
-    print("\n[Phase 2] Retrieving candidates from vector database...")
-    
-    profile = state["user_profile"]
-    
-    user_message = f"""Based on this user profile:
-{json.dumps(profile, indent=2)}
+def node_analyze_styles(user_query: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    prompt = f"""User request:
+{user_query}
 
-Simulate retrieving top 20 restaurants and top 20 recipes from a vector database.
+Retrieved candidates:
+{json.dumps(candidates, ensure_ascii=False, indent=2)}
 
-Return JSON with two arrays:
-- restaurants: [{{"name": str, "cuisine": str, "price": str, "rating": float, "description": str}}]
-- recipes: [{{"name": str, "cuisine": str, "difficulty": str, "prep_time": str, "description": str}}]
-
-Make the results realistic and diverse.
-"""
-    
+Analyze cuisine, flavors, atmosphere, and presentation fit.
+Return JSON: {{"styles": [{{"style": str, "flavor_profile": str, "match_reason": str}}]}}"""
     try:
-        response = call_agent("rag_retriever", user_message)
-        retrieved_data = json.loads(response)
-        restaurants = retrieved_data.get("restaurants", [])
-        recipes = retrieved_data.get("recipes", [])
-        print(f"✓ Retrieved {len(restaurants)} restaurants and {len(recipes)} recipes")
-    except Exception as e:
-        print(f"⚠ Error retrieving candidates: {e}")
-        restaurants, recipes = [], []
-    
-    state["retrieved_restaurants"] = restaurants
-    state["retrieved_recipes"] = recipes
-    state["workflow_step"] = "candidates_retrieved"
-    return state
+        return parse_json(call_agent("style_expert", prompt))
+    except (json.JSONDecodeError, Exception) as error:
+        return {"error": str(error), "styles": []}
 
-def node_analyze_trends(state: dict) -> dict:
-    """Analyze food trends in the retrieved candidates."""
-    print("\n[Phase 3a] Analyzing food trends...")
-    
-    restaurants = state["retrieved_restaurants"]
-    recipes = state["retrieved_recipes"]
-    
-    user_message = f"""Analyze current food trends in these options:
 
-Restaurants: {json.dumps(restaurants[:5], indent=2)}
-Recipes: {json.dumps(recipes[:5], indent=2)}
+def node_evaluate_nutrition(user_query: str, candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    prompt = f"""User request:
+{user_query}
 
-Identify 3-5 relevant trends and explain how they align with modern dining culture.
-Return JSON: {{"trends": [{{"name": str, "description": str, "relevance": str}}]}}
-"""
-    
+Retrieved candidates:
+{json.dumps(candidates, ensure_ascii=False, indent=2)}
+
+Summarize likely dietary considerations and nutritional balance without inventing facts.
+Return JSON: {{"considerations": [{{"topic": str, "details": str}}]}}"""
     try:
-        response = call_agent("food_trend_analyst", user_message)
-        trend_analysis = json.loads(response)
-        print(f"✓ Identified {len(trend_analysis.get('trends', []))} trends")
-    except Exception as e:
-        print(f"⚠ Error analyzing trends: {e}")
-        trend_analysis = {"error": str(e)}
-    
-    state["trend_analysis"] = trend_analysis
-    return state
+        return parse_json(call_agent("nutrition_expert", prompt))
+    except (json.JSONDecodeError, Exception) as error:
+        return {"error": str(error), "considerations": []}
 
 
-def node_analyze_styles(state: dict) -> dict:
-    """Analyze food styles and flavor profiles."""
-    print("\n[Phase 3b] Analyzing food styles...")
-    
-    restaurants = state["retrieved_restaurants"]
-    recipes = state["retrieved_recipes"]
-    profile = state["user_profile"]
-    
-    user_message = f"""
-        Analyze the food styles and flavor profiles that the user may like, in these options
+def run_recommendation_workflow(user_query: str) -> dict[str, Any]:
+    """Run retrieval, parallel analysis, and recommendation synthesis for an input query."""
+    candidates = node_retrieve_candidates(user_query)
 
-        Restaurants: {json.dumps(restaurants[:5], indent=2)}
-        Recipes: {json.dumps(recipes[:5], indent=2)}
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        trends_future = executor.submit(node_analyze_trends, user_query, candidates)
+        styles_future = executor.submit(node_analyze_styles, user_query, candidates)
+        nutrition_future = executor.submit(node_evaluate_nutrition, user_query, candidates)
 
-        this is the user profile:
+        trend_analysis = trends_future.result()
+        style_analysis = styles_future.result()
+        nutrition_analysis = nutrition_future.result()
 
-        User profile : {json.dumps(profile, indent = 2)}
+    synthesis_prompt = f"""Create the final restaurant recommendation for this request:
+{user_query}
 
-        return a JSON: {{"styles": [{{"style": str, "flavor profile": str}}]}}
-        
-    """ 
-    
-    try:
-        response = call_agent("food_style_expert", user_message)
-        style_analysis = json.loads(response)
-        print(f"✓ Style analysis completed")
-    except Exception as e:
-        print(f"⚠ Error analyzing styles: {e}")
-        style_analysis = {"error": str(e)}
-    
-    state["style_analysis"] = style_analysis
-    return state
+Candidates retrieved from the multimodal vector database:
+{json.dumps(candidates, ensure_ascii=False, indent=2)}
 
-def node_evaluate_nutrition(state: dict) -> dict:
-    """Evaluate nutritional aspects and dietary compliance."""
-    print("\n[Phase 3c] Evaluating nutrition...")
-    
-    restaurants = state["retrieved_restaurants"]
-    recipes = state["retrieved_recipes"]
-    profile = state["user_profile"]
-    
-    user_message = f"""Evaluate the nutritional fit of these options:
+Trend analysis:
+{json.dumps(trend_analysis, ensure_ascii=False, indent=2)}
 
-User Profile: {json.dumps(profile, indent=2)}
-Restaurants: {json.dumps(restaurants[:5], indent=2)}
-Recipes: {json.dumps(recipes[:5], indent=2)}
+Style analysis:
+{json.dumps(style_analysis, ensure_ascii=False, indent=2)}
 
-Check dietary restrictions, allergens, and nutritional balance.
-Return JSON: {{"compliant_items": [], "flagged_items": [], "nutritional_highlights": []}}
-"""
-    
-    try:
-        response = call_agent("nutrition_expert", user_message)
-        nutrition_analysis = json.loads(response)
-        print(f"✓ Nutrition evaluation completed")
-    except Exception as e:
-        print(f"⚠ Error evaluating nutrition: {e}")
-        nutrition_analysis = {"error": str(e)}
-    
-    state["nutrition_analysis"] = nutrition_analysis
-    return state
+Nutrition considerations:
+{json.dumps(nutrition_analysis, ensure_ascii=False, indent=2)}
 
-
-def node_generate_recommendations(state: dict) -> dict:
-    """Synthesize all analyses into final recommendations."""
-    print("\n[Phase 4] Generating final recommendations...")
-    
-    user_message = f"""Synthesize these insights into top 5 restaurant and top 5 recipe recommendations:
-
-User Profile: {json.dumps(state['user_profile'], indent=2)}
-Restaurants: {json.dumps(state['retrieved_restaurants'][:10], indent=2)}
-Recipes: {json.dumps(state['retrieved_recipes'][:10], indent=2)}
-Trends: {json.dumps(state['trend_analysis'], indent=2)}
-Styles: {json.dumps(state['style_analysis'], indent=2)}
-Nutrition: {json.dumps(state['nutrition_analysis'], indent=2)}
-
+Do not mention or infer a user profile. Recommend only from the retrieved candidates.
 Return JSON:
 {{
-  "restaurants": [{{"name": str, "reasoning": str}}],
-  "recipes": [{{"name": str, "reasoning": str}}]
+  "summary": str,
+  "recommendations": [
+    {{"name": str, "reasoning": str, "cuisine": str, "location": str, "score": float}}
+  ]
 }}
+Provide up to 5 recommendations."""
 
-Each reasoning should be 2-3 sentences explaining why it's a great match.
-"""
-    
     try:
-        response = call_agent("recommendation_expert", user_message)
-        recommendations = json.loads(response)
-        print(f"✓ Generated {len(recommendations.get('restaurants', []))} restaurant recommendations")
-        print(f"✓ Generated {len(recommendations.get('recipes', []))} recipe recommendations")
-    except Exception as e:
-        print(f"⚠ Error generating recommendations: {e}")
-        recommendations = {"error": str(e)}
-    
-    state["final_recommendations"] = recommendations
-    state["workflow_step"] = "complete"
-    return state
+        final = parse_json(call_agent("recommendation_expert", synthesis_prompt, temperature=0.5))
+    except (json.JSONDecodeError, Exception) as error:
+        final = {
+            "summary": "Could not synthesize the final recommendation.",
+            "recommendations": [],
+            "error": str(error),
+        }
 
-
-def run_workflow(user_input: str) -> dict:
-    """Run the full multi-agent workflow.
-    
-    Phases:
-      1. User Analysis      (sequential)
-      2. Data Retrieval      (sequential)
-      3. Analysis            (parallel – trends, styles, nutrition)
-      4. Synthesis           (sequential)
-    """
-    
-    # Initialize shared state
-    state = {
-        "user_input": user_input,
-        "user_profile": {},
-        "retrieved_restaurants": [],
-        "retrieved_recipes": [],
-        "trend_analysis": {},
-        "style_analysis": {},
-        "nutrition_analysis": {},
-        "final_recommendations": {},
-        "workflow_step": "start"
+    return {
+        "query": user_query,
+        "candidates": candidates,
+        "trend_analysis": trend_analysis,
+        "style_analysis": style_analysis,
+        "nutrition_analysis": nutrition_analysis,
+        "recommendation": final,
     }
-    
-    # Phase 1 – Sequential
-    state = node_generate_profile(state)
-    
-    # Phase 2 – Sequential
-    state = node_retrieve_candidates(state)
-    
-    # Phase 3 – Parallel using ThreadPoolExecutor
-    print("\n[Phase 3] Running analysis agents in parallel...")
-    
-    # Each function needs its own copy of state to read from,
-    # and we merge their outputs back afterwards.
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        future_trends   = executor.submit(node_analyze_trends, dict(state))
-        future_styles   = executor.submit(node_analyze_styles, dict(state))
-        future_nutrition = executor.submit(node_evaluate_nutrition, dict(state))
-        
-        result_trends   = future_trends.result()
-        result_styles   = future_styles.result()
-        result_nutrition = future_nutrition.result()
-        
-    # Merge parallel results back into state
-    state["trend_analysis"]    = result_trends["trend_analysis"]
-    state["style_analysis"]    = result_styles["style_analysis"]
-    state["nutrition_analysis"] = result_nutrition["nutrition_analysis"]
-    
-    # Phase 4 – Sequential
-    state = node_generate_recommendations(state)
-    
-    return state
-
-print("✓ Workflow function built successfully!")
 
 
-import traceback
+run_workflow = run_recommendation_workflow
 
-test_user_1 = """
-Restaurant Visit History:
-- Visited "Green Bowl" (Vegan, $$) 8 times
-- Visited "Mediterranean Grill" (Mediterranean, $$) 5 times
-- Visited "Juice Lab" (Smoothies, $) 3 times
-
-Social Media Posts:
-- "Loving my plant-based journey! 🌱"
-- "This gluten-free Mediterranean bowl is amazing!"
-- "Fresh juice is the best way to start the day."
-
-Dietary Restrictions: Vegan, Gluten-Free
-"""
-
-print("="*80)
-print("TEST CASE 1: Health-Conscious User")
-print("="*80)
-
-try:
-    result_1 = run_workflow(test_user_1)
-    print("\n" + "="*80)
-    print("FINAL RECOMMENDATIONS")
-    print("="*80)
-    print(json.dumps(result_1["final_recommendations"], indent=2))
-except Exception as e:
-    print(f"\nTest requires valid OpenAI API key. Error: {e}")
-    print(f"Error: {type(e).__name__}: {e}")
-    traceback.print_exc()
-
-
-test_user_2 = """
-Restaurant Visit History:
-- Visited "Omakase Sushi" (Japanese Fine Dining, $$$$) 4 times
-- Visited "Street Food Market" (International Fusion, $$) 6 times
-- Visited "Molecular Gastronomy Lab" (Experimental, $$$$) 2 times
-
-Social Media Posts:
-- "Mind-blown by the 12-course tasting menu! 🤯"
-- "Trying crickets for the first time. Surprisingly good!"
-- "This molecular take on traditional ramen is art."
-
-Dietary Restrictions: None
-"""
-
-print("="*80)
-print("TEST CASE 2: Adventurous Foodie")
-print("="*80)
-
-try:
-    result_2 = run_workflow(test_user_2)
-    print("\n" + "="*80)
-    print("FINAL RECOMMENDATIONS")
-    print("="*80)
-    print(json.dumps(result_2["final_recommendations"], indent=2))
-except Exception as e:
-    print(f"\nTest requires valid OpenAI API key. Error: {e}")
-
-
-def evaluate_recommendations(result: Dict[str, Any]):
-    """Evaluate the quality of recommendations."""
-    print("\n" + "="*80)
-    print("RECOMMENDATION EVALUATION")
-    print("="*80)
-    
-    profile = result.get("user_profile", {})
-    recommendations = result.get("final_recommendations", {})
-    
-    # Check if recommendations exist
-    restaurants = recommendations.get("restaurants", [])
-    recipes = recommendations.get("recipes", [])
-    
-    print(f"\n✓ Number of restaurant recommendations: {len(restaurants)}")
-    print(f"✓ Number of recipe recommendations: {len(recipes)}")
-    
-    # Check dietary compliance
-    dietary_restrictions = profile.get("dietary_restrictions", [])
-    if dietary_restrictions:
-        print(f"\n✓ Dietary restrictions identified: {', '.join(dietary_restrictions)}")
-        print("  → Check if recommendations respect these restrictions")
-    
-    # Check diversity
-    favorite_cuisines = profile.get("favorite_cuisines", [])
-    if favorite_cuisines:
-        print(f"\n✓ Favorite cuisines: {', '.join(favorite_cuisines)}")
-        print("  → Check if recommendations include these cuisines")
-    
-    # Evaluate reasoning quality
-    if restaurants:
-        print(f"\n✓ First restaurant recommendation:")
-        print(f"  Name: {restaurants[0].get('name', 'N/A')}")
-        print(f"  Reasoning: {restaurants[0].get('reasoning', 'N/A')}")
-    
-    if recipes:
-        print(f"\n✓ First recipe recommendation:")
-        print(f"  Name: {recipes[0].get('name', 'N/A')}")
-        print(f"  Reasoning: {recipes[0].get('reasoning', 'N/A')}")
-    
-    print("\n" + "="*80)
-
-
-# Evaluate Test Case 1 if available
-try:
-    if 'result_1' in locals():
-        evaluate_recommendations(result_1)
-except Exception as e:
-    print(f"Evaluation requires completed test run: {e}")
+if __name__ == "__main__":
+    print(json.dumps(run_recommendation_workflow("cozy restaurant with handmade noodles"), ensure_ascii=False, indent=2))
