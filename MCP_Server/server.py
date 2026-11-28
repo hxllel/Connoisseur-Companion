@@ -2,27 +2,32 @@
 from fastmcp import FastMCP
 from pathlib import Path
 import json
+import sys
 
 # Initializing our MCP server instance
 mcp = FastMCP("Connoisseur-Server")
 
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_DIR / "data"
+AGENTS_DIR = PROJECT_DIR / "agents"
 
-# Data paths
-DATA_DIR = Path(__file__).parent
 CULINARY_MAP_PATH = DATA_DIR / "California-Culinary-Map.txt"
-RESTAURANT_DATA_PATH = DATA_DIR / "structured-restaurant-data.json"
-REVIEW_DATA_PATH = DATA_DIR / "augmented-user-review.json"
+RESTAURANT_DATA_PATH = DATA_DIR / "structured_restaurant_data.json"
+REVIEW_DATA_PATH = DATA_DIR / "augmented_user_review.json"
+
+if str(AGENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENTS_DIR))
 
 # Helper functions
 def load_restaurant_data() -> list[dict]:
     """Load the structured restaurant data produced in Module 1."""
-    with open(RESTAURANT_DATA_PATH, "r") as f:
-        return json.load(f)
+    with open(RESTAURANT_DATA_PATH, "r", encoding="utf-8") as file:
+        return json.load(file)
 
 def load_review_data() -> list[dict]:
     """Load the augmented user reviews produced in Module 1."""
-    with open(REVIEW_DATA_PATH, "r") as f:
-        return json.load(f)
+    with open(REVIEW_DATA_PATH, "r", encoding="utf-8") as file:
+        return json.load(file)
 
 # MCP Resource - Exposing the Raw Culinary Map data
 @mcp.resource("culinary-map://california")
@@ -30,7 +35,7 @@ def get_culinary_map() -> str:
     """The full raw California Culinary Map text from Module 1.
     Contains detailed descriptions of 100+ restaurants across California
     including their vibes, cuisines, ratings, and price ranges."""
-    return CULINARY_MAP_PATH.read_text()
+    return CULINARY_MAP_PATH.read_text(encoding="utf-8")
 
 
 # TOOL 1 — Get Restaurant Info (Structured Search)
@@ -56,11 +61,13 @@ def get_restaurant_info(restaurant_name: str) -> str:
                 "message": f"No restaurant found matching '{restaurant_name}'.",
                 "suggestion": "Try a partial name like 'Iron' or 'Sakura'.",
             },
+            ensure_ascii=False,
             indent=2,
         )
 
     return json.dumps(
         {"status": "found", "count": len(matches), "results": matches},
+        ensure_ascii=False,
         indent=2,
     )
 
@@ -77,24 +84,22 @@ def recommend_by_vibe(vibe: str) -> str:
     # Pass 1: Search structured vibe tags in JSON
     structured_matches = []
     for restaurant in restaurants:
-        vibes_list = [v.lower() for v in restaurant.get("vibes", [])]
-        description = restaurant.get("description", "").lower()
-
-        if any(vibe_lower in v for v in vibes_list) or vibe_lower in description:
+        vibes = str(restaurant.get("vibe", "")).lower()
+        environment = str(restaurant.get("environment", "")).lower()
+        if vibe_lower in vibes or vibe_lower in environment:
             structured_matches.append(
                 {
-                    "name": restaurant["name"],
-                    "neighborhood": restaurant["neighborhood"],
-                    "cuisine": restaurant["cuisine"],
-                    "rating": restaurant["rating"],
-                    "vibes": restaurant["vibes"],
-                    "price_range": restaurant["price_range"],
+                    "name": restaurant.get("name"),
+                    "location": restaurant.get("location"),
+                    "cuisine": restaurant.get("food_style"),
+                    "rating": restaurant.get("rating"),
+                    "vibe": restaurant.get("vibe"),
+                    "price_range": restaurant.get("price_range"),
                 }
             )
 
     # Pass 2: Search the raw text for additional matches 
-    raw_text = CULINARY_MAP_PATH.read_text()
-    paragraphs = raw_text.split("\n\n")
+    paragraphs = CULINARY_MAP_PATH.read_text(encoding="utf-8").split("\n\n")
     text_excerpts = []
     for para in paragraphs:
         if vibe_lower in para.lower() and para.strip():
@@ -106,44 +111,96 @@ def recommend_by_vibe(vibe: str) -> str:
             "structured_matches": structured_matches,
             "raw_text_excerpts": text_excerpts[:5],
         },
+        ensure_ascii=False,
         indent=2,
     )
 
 
-# TOOL 3 — Get Review (Returns Review Data for Lab 2 Demonstration)
+# TOOL 3 — Get Review (Returns Review Data)
 @mcp.tool()
 def get_review(restaurant_name: str) -> str:
     """Retrieve the full review for a restaurant."""
-    reviews = load_review_data()
+    restaurants = load_restaurant_data()
     query = restaurant_name.lower().strip()
+    restaurant = next(
+        (
+            item
+            for item in restaurants
+            if query in item.get("name", "").lower()
+        ),
+        None,
+    )
 
-    # Find the matching review
-    matching_review = None
-    for review in reviews:
-        if query in review["restaurant_name"].lower():
-            matching_review = review
-            break
-    
-    # Return a not found message if no review matches the query
-    if not matching_review:
+    if restaurant is None:
         return json.dumps(
-            {
-                "status": "Not found" , 
-                "message": "Not found the reviews that matches with the description" , 
-            },
+            {"status": "not_found", "message": "Restaurant not found."},
+            ensure_ascii=False,
+            indent=2,
+        )
+
+    matching_review = next(
+        (
+            review
+            for review in load_review_data()
+            if str(review.get("itemId")) == str(restaurant.get("itemId"))
+        ),
+        None,
+    )
+
+    if matching_review is None:
+        return json.dumps(
+            {"status": "not_found", "message": "No matching review found."},
+            ensure_ascii=False,
             indent=2,
         )
 
     return json.dumps(
         {
             "status": "found",
-            "restaurant": matching_review["restaurant_name"],
-            "reviewer": matching_review["reviewer"],
-            "rating": matching_review["rating"],
-            "review_text": matching_review["review_text"],
-            "image_description": matching_review.get("image_description", "N/A"),
-            "visit_date": matching_review.get("visit_date", "N/A"),
+            "restaurant": restaurant.get("name"),
+            "reviewer": matching_review.get("userId"),
+            "rating": matching_review.get("rating"),
+            "review_text": matching_review.get("text"),
+            "image_description": (
+                matching_review.get("image_captions", ["N/A"])[0]
+                if matching_review.get("image_captions")
+                else "N/A"
+            ),
+            "visit_date": matching_review.get("date"),
         },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+def retrieve_multimodal(query: str, k: int = 8) -> str:
+    """Retrieve relevant restaurant and recipe candidates using the existing ChromaDB fusion methods."""
+    retrieval_dir = PROJECT_DIR / "retrieve_information"
+    if str(retrieval_dir) not in sys.path:
+        sys.path.insert(0, str(retrieval_dir))
+
+    import multimodal_similarity_fusion as fusion
+
+    rows = fusion.fuse_rank(
+        query,
+        k_text=k,
+        k_img=k,
+        w_text=0.6,
+        w_img=0.4,
+        top_n=k,
+    )
+    return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def recommend_restaurants(query: str) -> str:
+    """Run the multi-agent workflow to retrieve candidates and synthesize restaurant recommendations."""
+    from multi_agent_recomendation import run_recommendation_workflow
+
+    return json.dumps(
+        run_recommendation_workflow(query),
+        ensure_ascii=False,
         indent=2,
     )
 

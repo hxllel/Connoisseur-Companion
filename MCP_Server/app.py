@@ -1,166 +1,181 @@
 # Libraries to create our MCP host application
 import os
+import json
 import gradio as gr
 from pathlib import Path
+from dotenv import load_dotenv
 from fastmcp.client import Client, PythonStdioTransport
-from langchain_ibm import ChatWatsonx
-from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, SystemMessage
+from openai import AsyncOpenAI
+
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+SERVER_SCRIPT = str(Path(__file__).resolve().parent / "server.py")
+MODEL = "gpt-4o-mini"
+openai_client = AsyncOpenAI()
+
+
+def get_text_from_mcp_result(result) -> str:
+    """Convert MCP content items into a plain text response."""
+    if not getattr(result, "content", None):
+        return "(no result)"
+
+    parts = []
+    for item in result.content:
+        text = getattr(item, "text", None)
+        parts.append(text if text is not None else str(item))
+    return "\n".join(parts)
+
 
 # Configuration
-SERVER_SCRIPT = str(Path(__file__).parent / "server.py")
-
-
 project_id = (
     os.environ.get("WATSONX_AI_PROJECT_ID")
     or os.environ.get("WATSONX_PROJECT_ID")
 )
 
-# Initializing the WatsonX LLM
-def make_model():
-    return ChatWatsonx(
-        model_id="ibm/granite-4-h-small",
-        url="https://us-south.ml.cloud.ibm.com",
-        project_id=project_id,
-        params={"temperature": 0.7},
-    )
-
 # MCP Host — ReAct Agent Loop
-async def chat_with_agent(user_message: str, history: list) -> str:
-    """Connect to the MCP server, discover tools, and run a ReAct loop.
-    The LLM decides which tools to call, calls them via the MCP server,
-    and repeats until it produces a final text response."""
+async def chat_with_agent(user_message: str, history: list | None = None) -> str:
+    """Process a query through MCP tools and the multi-agent recommendation workflow."""
+    history = history or []
     transport = PythonStdioTransport(script_path=SERVER_SCRIPT)
 
     async with Client(transport) as client:
-        # Discover available tools from the MCP server
         mcp_tools = await client.list_tools()
-
-        # Convert MCP tool schemas to OpenAI-style tool definitions for the LLM
         openai_tools = [
             {
                 "type": "function",
                 "function": {
-                    "name": t.name,
-                    "description": t.description or "",
-                    "parameters": t.inputSchema,
+                    "name": tool.name,
+                    "description": tool.description or "",
+                    "parameters": tool.inputSchema,
                 },
             }
-            for t in mcp_tools
+            for tool in mcp_tools
         ]
 
-        model = make_model().bind_tools(openai_tools)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are Connoisseur Companion, a restaurant recommendation assistant. "
+                    "Use recommend_restaurants for requests that need a recommendation. "
+                    "Use get_restaurant_info for exact restaurant names, recommend_by_vibe for atmosphere "
+                    "searches, get_review for reviews, and retrieve_multimodal for direct vector retrieval. "
+                    "Base every answer on tool output and do not invent restaurants."
+                ),
+            }
+        ]
 
-        SYSTEM_PROMPT = "You are an assistant that recommends restaurants, based in the preferences of the user"
-        # Build the message list from chat history and the new user message
-        messages = [SystemMessage(content=SYSTEM_PROMPT)]
-        for msg in history:
-            role = msg.get("role", "")
-            content = msg.get("content", "")
+        for message in history:
+            role = message.get("role")
+            content = message.get("content")
             if role == "user" and content:
-                messages.append(HumanMessage(content=content))
-            elif role == "assistant" and content:
-                messages.append(AIMessage(content=content))
-        messages.append(HumanMessage(content=user_message))
+                messages.append({"role": "user", "content": content})
+            elif role == "assistant" and content and content != "Thinking...":
+                messages.append({"role": "assistant", "content": content})
+
+        messages.append({"role": "user", "content": user_message})
 
         # ReAct loop — call tools until the LLM returns a plain text reply
         for _ in range(10):
-            response = await model.ainvoke(messages)
-            messages.append(response)
+            response = await openai_client.chat.completions.create(
+                model=MODEL,
+                temperature=0.3,
+                messages=messages,
+                tools=openai_tools,
+                tool_choice="auto",
+            )
 
-            # No tool calls means the LLM is done — return the final response
-            if not response.tool_calls:
-                raw = response.content
-                if isinstance(raw, list):
-                    return " ".join(
-                        b.get("text", "") if isinstance(b, dict) else str(b)
-                        for b in raw
-                    )
-                return str(raw)
+            choice = response.choices[0]
+            assistant_message = choice.message
+
+            if not assistant_message.tool_calls:
+                content = assistant_message.content or "I couldn't generate a response."
+                return content
+
+            messages.append(assistant_message.model_dump(exclude_none=True))
 
             # Execute each tool call via the MCP server and feed results back
-            for tool_call in response.tool_calls:
-                result = await client.call_tool(tool_call["name"], tool_call["args"])
-                tool_output = " ".join(
-                    item.text if hasattr(item, "text") else str(item)
-                    for item in result.content
-                ) if result.content else "(no result)"
-                messages.append(ToolMessage(content=tool_output, tool_call_id=tool_call["id"]))
+            for tool_call in assistant_message.tool_calls:
+                try:
+                    arguments = json.loads(tool_call.function.arguments or "{}")
+                    result = await client.call_tool(tool_call.function.name, arguments)
+                    tool_output = get_text_from_mcp_result(result)
+                except Exception as error:
+                    tool_output = f"Tool error: {error}"
 
-        return "I wasn't able to complete that request. Please try again."
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": tool_output,
+                    }
+                )
+
+    return "I wasn't able to complete that request. Please try again."
 
 
 # Gradio Event Handler
 async def handle_chat(user_message, history):
-    if history is None:
-        history = []
     if not user_message or not user_message.strip():
-        yield history
+        yield history or []
         return
 
-    # Show a thinking placeholder while the agent runs
+    history = history or []
     history = history + [
-        {"role": "user", "content": user_message},
+        {"role": "user", "content": user_message.strip()},
         {"role": "assistant", "content": "Thinking..."},
     ]
     yield history
 
-    response_text = await chat_with_agent(user_message, history[:-2])
+    response_text = await chat_with_agent(user_message.strip(), history[:-2])
     history[-1] = {"role": "assistant", "content": response_text}
     yield history
 
 
 # Gradio Interface
 with gr.Blocks(title="Connoisseur Companion") as demo:
-    gr.Markdown("# Connoisseur Companion\nYour AI guide to California's restaurant scene. Ask me about restaurants by name, cuisine, or vibe!")
+    gr.Markdown(
+        "# Connoisseur Companion\n"
+        "Your AI guide to California's restaurant scene. Ask for a recommendation "
+        "by cuisine, ambience, location, or dish."
+    )
 
     chatbot = gr.Chatbot(height=500)
     msg_input = gr.Textbox(
         label="Ask about restaurants",
-        placeholder='e.g., "Find me a moody spot in DTLA" or "Tell me about Sakura Garden"',
+        placeholder='e.g., "Find a romantic restaurant with ocean views"',
     )
 
     with gr.Row():
         btn1 = gr.Button("Find moody restaurants", size="sm")
-        btn2 = gr.Button("Tell me about Iron & Embers", size="sm")
-        btn3 = gr.Button("Zen dining in Little Tokyo?", size="sm")
+        btn2 = gr.Button("Tell me about the Gilded Artichoke", size="sm")
+        btn3 = gr.Button("Zen dining in Little Tokyo", size="sm")
 
     msg_input.submit(handle_chat, [msg_input, chatbot], [chatbot])
     msg_input.submit(lambda: "", None, msg_input)
 
-    btn1.click(handle_chat, [gr.State("Find me some moody restaurants"), chatbot], [chatbot])
-    btn2.click(handle_chat, [gr.State("Tell me about Iron & Embers"), chatbot], [chatbot])
-    btn3.click(handle_chat, [gr.State("What's a zen dining experience in Little Tokyo?"), chatbot], [chatbot])
-# Gradio Interface
-with gr.Blocks(title="Connoisseur Companion") as demo:
-    gr.Markdown("# Connoisseur Companion\nYour AI guide to California's restaurant scene. Ask me about restaurants by name, cuisine, or vibe!")
-
-    chatbot = gr.Chatbot(height=500)
-    msg_input = gr.Textbox(
-        label="Ask about restaurants",
-        placeholder='e.g., "Find me a moody spot in DTLA" or "Tell me about Sakura Garden"',
+    btn1.click(
+        handle_chat,
+        [gr.State("Find me some moody restaurants"), chatbot],
+        [chatbot],
     )
-
-    with gr.Row():
-        btn1 = gr.Button("Find moody restaurants", size="sm")
-        btn2 = gr.Button("Tell me about Iron & Embers", size="sm")
-        btn3 = gr.Button("Zen dining in Little Tokyo?", size="sm")
-
-    msg_input.submit(handle_chat, [msg_input, chatbot], [chatbot])
-    msg_input.submit(lambda: "", None, msg_input)
-
-    btn1.click(handle_chat, [gr.State("Find me some moody restaurants"), chatbot], [chatbot])
-    btn2.click(handle_chat, [gr.State("Tell me about Iron & Embers"), chatbot], [chatbot])
-    btn3.click(handle_chat, [gr.State("What's a zen dining experience in Little Tokyo?"), chatbot], [chatbot])
-
+    btn2.click(
+        handle_chat,
+        [gr.State("Tell me about The Gilded Artichoke"), chatbot],
+        [chatbot],
+    )
+    btn3.click(
+        handle_chat,
+        [gr.State("Find a zen dining experience in Little Tokyo"), chatbot],
+        [chatbot],
+    )
 
 
 # Launch the App
 if __name__ == "__main__":
     print("Starting Connoisseur Companion...")
-    demo.launch(
-        share=True,
-        theme=gr.themes.Soft(),
-    )
+    demo.launch(share=True, theme=gr.themes.Soft())
 
 
 
