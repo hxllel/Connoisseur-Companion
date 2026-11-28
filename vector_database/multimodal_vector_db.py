@@ -28,7 +28,7 @@ print("✅ Environment ready")
 
 # NOTE: Ensure the JSON files are in your current working directory.
 
-with open("structured_restaurant_data.json", "r") as f:
+with open("../data/structured_restaurant_data.json", "r") as f:
     restaurants = json.load(f)
 
 with open("augmented_food_recipe.json", "r") as f:
