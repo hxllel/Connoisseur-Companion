@@ -1,8 +1,10 @@
 # Libraries for MCP client, LLM handling, and async operations
 import asyncio
 import json
+import os
 from pathlib import Path
-from anthropic import Anthropic
+from dotenv import load_dotenv
+from openai import OpenAI
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import (
@@ -15,6 +17,7 @@ from mcp.types import (
 # Configuration
 SERVER_SCRIPT = str(Path(__file__).parent / "server.py")
 PROJECT_DIR = Path(__file__).parent.resolve()
+load_dotenv(PROJECT_DIR.parent / ".env")
 
 # StdioServerParameters launches "python server.py" via stdin/stdout
 server_params = StdioServerParameters(
@@ -29,33 +32,32 @@ def list_roots() -> list[Root]:
     return [Root(uri=f"file://{PROJECT_DIR}", name=PROJECT_DIR.name)]
 
 
-# Anthropic client used to fulfill sampling requests from the server
-anthropic_client = Anthropic()
+# OpenAI client used to fulfill sampling requests from the server
+openai_client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
 # SAMPLING — Handle LLM requests delegated from the server
 async def handle_sampling(params: CreateMessageRequestParams) -> CreateMessageResult:
-    """Run a Claude LLM call on behalf of the server and return the result."""
+    """Run a GPT-4o mini call on behalf of the server and return the result."""
     # Extract the prompt text from the first sampling message
     prompt = params.messages[0].content.text
 
     print(f"\n[Sampling] Server requested LLM task:")
     print(f"  Prompt preview: {prompt[:150]}...")
 
-    response = anthropic_client.messages.create(
-        model="claude-sonnet-5",
+    response = openai_client.chat.completions.create(
+        model="gpt-4o-mini",
         max_tokens=params.maxTokens or 200,
-        thinking={"type": "disabled"},
         messages=[{"role": "user", "content": prompt}],
     )
 
-    response_text = response.content[0].text
+    response_text = response.choices[0].message.content or ""
     print(f"  LLM Response: {response_text[:100]}...")
 
     return CreateMessageResult(
         role="assistant",
         content=TextContent(type="text", text=response_text),
-        model="claude-sonnet-5",
+        model="gpt-4o-mini",
     )
 
 # HELPER — Open a session, call a tool, and return the parsed JSON result

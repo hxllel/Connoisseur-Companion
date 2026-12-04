@@ -3,7 +3,9 @@ from fastmcp import FastMCP
 from pathlib import Path
 import json
 import sys
-
+ruta_raiz = Path(__file__).resolve().parent.parent
+sys.path.append(str(ruta_raiz))
+import retrieve_information.multimodal_similarity_fusion as fusion
 # Initializing our MCP server instance
 mcp = FastMCP("Connoisseur-Server")
 
@@ -180,7 +182,7 @@ def retrieve_multimodal(query: str, k: int = 8) -> str:
     if str(retrieval_dir) not in sys.path:
         sys.path.insert(0, str(retrieval_dir))
 
-    import multimodal_similarity_fusion as fusion
+    
 
     rows = fusion.fuse_rank(
         query,

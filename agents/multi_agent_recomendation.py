@@ -4,9 +4,12 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-
+from dotenv import load_dotenv
 from openai import OpenAI
 
+ruta_raiz = Path(__file__).resolve().parent.parent
+sys.path.append(str(ruta_raiz))
+import retrieve_information.multimodal_similarity_fusion as fusion
 
 MAIN_DIR = Path(__file__).resolve().parent.parent
 RETRIEVAL_DIR = MAIN_DIR / "retrieve_information"
@@ -14,8 +17,10 @@ if str(RETRIEVAL_DIR) not in sys.path:
     sys.path.insert(0, str(RETRIEVAL_DIR))
 
 
+load_dotenv()
 client = OpenAI()
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
+MODEL = "gpt-4o-mini"
 
 AGENT_CONFIGS = {
     "rag_retriever": {
@@ -71,7 +76,7 @@ def parse_json(response: str) -> dict[str, Any]:
 
 def node_retrieve_candidates(user_query: str) -> list[dict[str, Any]]:
     """Retrieve candidates using the existing multimodal fusion methods and ChromaDB."""
-    import multimodal_similarity_fusion as fusion
+
 
     rows = fusion.fuse_rank(
         user_query,
