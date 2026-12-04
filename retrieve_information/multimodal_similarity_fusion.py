@@ -5,6 +5,7 @@
 
 # Standard library
 import os
+import sys
 from pathlib import Path
 
 # Third-party
@@ -15,7 +16,7 @@ from langchain_chroma import Chroma
 from sentence_transformers import SentenceTransformer
 from transformers import CLIPModel, CLIPProcessor
 
-print("✅ Environment ready")
+sys.stderr.write("✅ Environment ready\n")
 
 
 
@@ -42,8 +43,8 @@ if n_articles <= 0 or n_images <= 0:
         "One or more collections are empty. Please rerun Lesson 1 to rebuild the index."
     )
 
-print(f"✅ Article vectors: {n_articles}")
-print(f"✅ Image vectors:   {n_images}")
+sys.stderr.write(f"✅ Article vectors: {n_articles}\n")
+sys.stderr.write(f"✅ Image vectors:   {n_images}\n")
 
 # ================================
 # Initialize embedding models
@@ -60,7 +61,7 @@ def embed_texts(texts, batch_size=64):
         normalize_embeddings=True,  # cosine-ready
     ).astype(np.float32)
 
-print("✅ Text embedder ready")
+sys.stderr.write("✅ Text embedder ready\n")
 
 
 # ---- CLIP embedding model (512-d) for image + query text ----
@@ -77,19 +78,27 @@ def embed_images(paths, batch_size=16):
         batch = paths[i:i+batch_size]
         imgs = [Image.open(p).convert("RGB") for p in batch]
         inputs = clip_processor(images=imgs, return_tensors="pt").to(device)
-        feats = clip_model.get_image_features(**inputs)          # (B,512)
-        feats = feats / feats.norm(dim=-1, keepdim=True)         # cosine-ready
+        image_outputs = clip_model.vision_model(pixel_values=inputs["pixel_values"])
+        pooled = getattr(image_outputs, "pooler_output", None)
+        if pooled is None:
+            pooled = image_outputs[1]
+        feats = clip_model.visual_projection(pooled)
+        feats = feats / feats.norm(dim=-1, keepdim=True)
         vecs.append(feats.cpu().numpy().astype(np.float32))
     return np.vstack(vecs)
 
 @torch.no_grad()
 def embed_query_clip_text(query: str):
     inputs = clip_processor(text=[query], return_tensors="pt", padding=True).to(device)
-    feats = clip_model.get_text_features(**inputs)              # (1,512)
-    feats = feats / feats.norm(dim=-1, keepdim=True)            # cosine-ready
+    text_outputs = clip_model.text_model(**inputs)
+    pooled = getattr(text_outputs, "pooler_output", None)
+    if pooled is None:
+        pooled = text_outputs[1]
+    feats = clip_model.text_projection(pooled)
+    feats = feats / feats.norm(dim=-1, keepdim=True)
     return feats[0].cpu().numpy().astype(np.float32)
 
-print("✅ CLIP embedders ready")
+sys.stderr.write("✅ CLIP embedders ready\n")
 
 # ================================
 # Utilities
@@ -165,7 +174,7 @@ def retrieve_images_by_text(query: str, k: int = 5, where: dict | None = None):
     sims = _to_similarity(dists)
     return ids, docs, metas, sims
 
-print("✅ Retrieval functions ready")
+sys.stderr.write("✅ Retrieval functions ready\n")
 
 
 # ================================

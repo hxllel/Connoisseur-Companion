@@ -27,11 +27,6 @@ def get_text_from_mcp_result(result) -> str:
     return "\n".join(parts)
 
 
-# Configuration
-project_id = (
-    os.environ.get("WATSONX_AI_PROJECT_ID")
-    or os.environ.get("WATSONX_PROJECT_ID")
-)
 
 # MCP Host — ReAct Agent Loop
 async def chat_with_agent(user_message: str, history: list | None = None) -> str:
@@ -47,7 +42,7 @@ async def chat_with_agent(user_message: str, history: list | None = None) -> str
                 "function": {
                     "name": tool.name,
                     "description": tool.description or "",
-                    "parameters": tool.inputSchema,
+                    "parameters": getattr(tool, "input_schema", getattr(tool, "inputSchema", {})),
                 },
             }
             for tool in mcp_tools
