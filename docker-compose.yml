@@ -1,0 +1,29 @@
+services:
+  backend:
+    build: .
+    env_file: .env
+    environment:
+      - CORS_ORIGINS=http://localhost:3000
+    volumes:
+      # ChromaDB built by vector_database/multimodal_vector_db.py (expected at ~/chroma_multimodal)
+      - ${CHROMA_DIR:-~/chroma_multimodal}:/root/chroma_multimodal
+      # Cache for the CLIP / MiniLM models so they download only once
+      - hf_cache:/root/.cache/huggingface
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3000:80"
+
+volumes:
+  hf_cache:

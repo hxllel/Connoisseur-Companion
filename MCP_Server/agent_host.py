@@ -1,7 +1,7 @@
-# Libraries to create our MCP host application
+# MCP host: ReAct loop that connects the LLM with the MCP server tools
 import os
+import sys
 import json
-import gradio as gr
 from pathlib import Path
 from dotenv import load_dotenv
 from fastmcp.client import Client, PythonStdioTransport
@@ -32,7 +32,13 @@ def get_text_from_mcp_result(result) -> str:
 async def chat_with_agent(user_message: str, history: list | None = None) -> str:
     """Process a query through MCP tools and the multi-agent recommendation workflow."""
     history = history or []
-    transport = PythonStdioTransport(script_path=SERVER_SCRIPT)
+    # Pass the full environment so the MCP subprocess receives OPENAI_API_KEY
+    # (by default the stdio transport only inherits a minimal safe set of vars).
+    transport = PythonStdioTransport(
+        script_path=SERVER_SCRIPT,
+        env=dict(os.environ),
+        python_cmd=sys.executable,
+    )
 
     async with Client(transport) as client:
         mcp_tools = await client.list_tools()
@@ -108,70 +114,3 @@ async def chat_with_agent(user_message: str, history: list | None = None) -> str
                 )
 
     return "I wasn't able to complete that request. Please try again."
-
-
-# Gradio Event Handler
-async def handle_chat(user_message, history):
-    if not user_message or not user_message.strip():
-        yield history or []
-        return
-
-    history = history or []
-    history = history + [
-        {"role": "user", "content": user_message.strip()},
-        {"role": "assistant", "content": "Thinking..."},
-    ]
-    yield history
-
-    response_text = await chat_with_agent(user_message.strip(), history[:-2])
-    history[-1] = {"role": "assistant", "content": response_text}
-    yield history
-
-
-# Gradio Interface
-with gr.Blocks(title="Connoisseur Companion") as demo:
-    gr.Markdown(
-        "# Connoisseur Companion\n"
-        "Your AI guide to California's restaurant scene. Ask for a recommendation "
-        "by cuisine, ambience, location, or dish."
-    )
-
-    chatbot = gr.Chatbot(height=500)
-    msg_input = gr.Textbox(
-        label="Ask about restaurants",
-        placeholder='e.g., "Find a romantic restaurant with ocean views"',
-    )
-
-    with gr.Row():
-        btn1 = gr.Button("Find moody restaurants", size="sm")
-        btn2 = gr.Button("Tell me about the Gilded Artichoke", size="sm")
-        btn3 = gr.Button("Zen dining in Little Tokyo", size="sm")
-
-    msg_input.submit(handle_chat, [msg_input, chatbot], [chatbot])
-    msg_input.submit(lambda: "", None, msg_input)
-
-    btn1.click(
-        handle_chat,
-        [gr.State("Find me some moody restaurants"), chatbot],
-        [chatbot],
-    )
-    btn2.click(
-        handle_chat,
-        [gr.State("Tell me about The Gilded Artichoke"), chatbot],
-        [chatbot],
-    )
-    btn3.click(
-        handle_chat,
-        [gr.State("Find a zen dining experience in Little Tokyo"), chatbot],
-        [chatbot],
-    )
-
-
-# Launch the App
-if __name__ == "__main__":
-    print("Starting Connoisseur Companion...")
-    demo.launch(share=True, theme=gr.themes.Soft())
-
-
-
-
