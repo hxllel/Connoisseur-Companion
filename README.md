@@ -260,26 +260,4 @@ Respuesta:
 - **Ruta fija de ChromaDB**: los scripts usan `~/chroma_multimodal`.
 - **Sin autenticación** en la API.
 
----
 
-## Hoja de ruta: datos reales (p. ej. Ciudad de México)
-
-Es posible sustituir los datos ficticios por restaurantes reales manteniendo la misma estructura:
-
-| Fuente | Aporta | Costo |
-|---|---|---|
-| DENUE (INEGI) | Catálogo oficial de establecimientos: nombre, dirección, coordenadas, alcaldía, giro | Gratis (API oficial) |
-| OpenStreetMap (Overpass API) | Restaurantes con tipo de cocina, horarios y sitio web | Gratis |
-| Google Places API (New) | Rating, nivel de precio, hasta 5 reseñas, fotos, resumen editorial y atributos | De pago por consulta |
-| Foursquare Places / TripAdvisor Content API | Tips, fotos y reseñas parciales | Plan gratuito limitado o requiere aprobación |
-
-Pipeline propuesto:
-
-1. **Catálogo base** desde DENUE u OSM, filtrado por alcaldía o colonia.
-2. **Enriquecimiento** con Google Places (rating, precio, reseñas, fotos).
-3. **Estructuración con LLM** reutilizando el paso 1 para generar `vibe`, `environment`, `signatures`, `shortcomings`, etc., a partir de reseñas reales.
-4. **Fotos**: descarga, descripción con modelo de visión y embeddings CLIP.
-5. **Reconstrucción de ChromaDB** con las mismas colecciones, usando colonia/alcaldía como `location`.
-6. **Nuevas herramientas MCP** opcionales: búsqueda por cercanía, "abierto ahora", filtros por alcaldía.
-
-Consideraciones: usar las APIs oficiales en lugar de hacer scraping (Google Maps y TripAdvisor lo prohíben en sus términos), respetar las reglas de almacenamiento de cada proveedor (Google permite guardar el `place_id` indefinidamente, pero el resto del contenido debe refrescarse) y atribuir las reseñas a sus autores.
